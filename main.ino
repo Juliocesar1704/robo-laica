@@ -1,5 +1,10 @@
 // =========================================================================
-// 1. PINAGEM VALIDADA (Arduino Mega 2560)
+// SEGUIDOR DE LINHA - Arduino Mega 2560 + L298N + 3 sensores + HC-SR04
+// Controle PD + recuperação de linha perdida + ultrassom não bloqueante
+// =========================================================================
+
+// =========================================================================
+// 1. PINAGEM VALIDADA (igual à sua)
 // =========================================================================
 
 const int SENSOR_ESQ = 13; // Esquerda
@@ -21,23 +26,53 @@ const int TRIG = 22;
 const int ECHO = 24;
 
 // =========================================================================
-// 2. CALIBRAÇÃO DE VELOCIDADE E SENTIDO DOS MOTORES
+// 2. AJUSTES (é aqui que você calibra o robô)
 // =========================================================================
 
-// Sentido corrigido para ambos andarem PARA FRENTE no sensor do meio:
 const bool INVERTER_MOTOR_ESQ = false;
 const bool INVERTER_MOTOR_DIR = false;
 
-const int VEL_RETA         = 145; // Velocidade na reta
-const int VEL_CURVA_SUAVE  = 0;   // Para a esteira interna na curva leve
-const int VEL_GIRO_FECHADO = 180; // Velocidade de giro no eixo em curva fechada
-const int DISTANCIA_PARADA = 15;  // Distância em cm para frear diante de obstáculo
+// --- Velocidades (0 a 255) ---
+const int VEL_BASE = 140;  // Velocidade nas retas e base das correções
+const int VEL_GIRO = 170;  // Giro no eixo (curva fechada / procurando a linha)
 
-int ultimaDirecao = 0;
-bool paradoPorObstaculo = false;
+// --- Controle PD ---
+// KP: quanto mais alto, mais forte ele corrige o desvio.
+// KD: amortece oscilações (aumente se ele ficar "balançando").
+const float KP = 110.0;
+const float KD = 30.0;
+const unsigned long PERIODO_PD = 5; // ms entre cálculos do PD
+
+// --- Linha perdida ---
+const unsigned long TEMPO_LACUNA = 120;      // ms seguindo reto se perdeu no centro (falha na linha)
+const unsigned long TEMPO_MAX_PERDIDO = 2500; // ms procurando; depois disso para os motores
+
+// --- Obstáculo ---
+const int DISTANCIA_PARADA = 15;              // cm
+const unsigned long INTERVALO_ULTRASSOM = 50; // ms entre medições
+
+// --- Depuração pela Serial (9600) ---
+const bool DEBUG = true;
 
 // =========================================================================
-// 3. SETUP
+// 3. VARIÁVEIS DE ESTADO
+// =========================================================================
+
+int ultimoLado = 0;            // -1 = linha vista à esquerda | +1 = à direita
+float erroAnterior = 0;
+float correcao = 0;
+unsigned long ultimoControle = 0;
+
+bool perdido = false;
+unsigned long inicioPerdida = 0;
+
+bool obstaculo = false;
+bool paradoPorObstaculo = false;
+int leiturasPerto = 0;
+unsigned long ultimaMedicao = 0;
+
+// =========================================================================
+// 4. SETUP
 // =========================================================================
 
 void setup() {
@@ -62,66 +97,146 @@ void setup() {
 }
 
 // =========================================================================
-// 4. LOOP PRINCIPAL
+// 5. LOOP PRINCIPAL
 // =========================================================================
 
 void loop() {
-  // 1. Verifica obstáculo
-  long distancia = medirDistancia();
-  if (distancia > 0 && distancia <= DISTANCIA_PARADA) {
+  // 1. Obstáculo (medição rápida, só a cada INTERVALO_ULTRASSOM)
+  atualizarObstaculo();
+  if (obstaculo) {
     if (!paradoPorObstaculo) {
       frearMotores();
       paradoPorObstaculo = true;
     }
     return;
-  } else {
-    paradoPorObstaculo = false;
   }
+  paradoPorObstaculo = false;
 
   // 2. Lê os 3 sensores
-  bool esq = (digitalRead(SENSOR_ESQ) == LINHA);
-  bool cen = (digitalRead(SENSOR_CEN) == LINHA);
-  bool dir = (digitalRead(SENSOR_DIR) == LINHA);
+  int esq = (digitalRead(SENSOR_ESQ) == LINHA) ? 1 : 0;
+  int cen = (digitalRead(SENSOR_CEN) == LINHA) ? 1 : 0;
+  int dir = (digitalRead(SENSOR_DIR) == LINHA) ? 1 : 0;
+  int qtd = esq + cen + dir;
 
-  // 3. Decisão de movimento
-  if (!esq && cen && !dir) {
-    // Apenas meio (0 1 0) -> Segue reto para frente
-    ultimaDirecao = 0;
-    moverMotores(VEL_RETA, VEL_RETA);
+  if (DEBUG) {
+    static unsigned long ultimoPrint = 0;
+    if (millis() - ultimoPrint > 100) {
+      ultimoPrint = millis();
+      Serial.print(esq); Serial.print(' ');
+      Serial.print(cen); Serial.print(' ');
+      Serial.println(dir);
+    }
   }
-  else if (esq && cen && !dir) {
-    // Esquerda + Meio (1 1 0) -> Curva suave à esquerda
-    ultimaDirecao = -1;
-    moverMotores(VEL_CURVA_SUAVE, VEL_RETA);
+
+  // 3. Perdeu a linha (0 0 0): procura no último lado visto
+  if (qtd == 0) {
+    tratarLinhaPerdida();
+    return;
   }
-  else if (esq && !cen && !dir) {
-    // Apenas Esquerda (1 0 0) -> Gira no eixo para esquerda
-    ultimaDirecao = -1;
-    moverMotores(-VEL_GIRO_FECHADO, VEL_GIRO_FECHADO);
+  perdido = false;
+
+  // 4. Só o sensor externo vê a linha: curva fechada, gira no eixo
+  if (esq && !cen && !dir) {
+    ultimoLado = -1;
+    erroAnterior = -1;
+    moverMotores(-VEL_GIRO, VEL_GIRO);
+    return;
   }
-  else if (!esq && cen && dir) {
-    // Meio + Direita (0 1 1) -> Curva suave à direita
-    ultimaDirecao = 1;
-    moverMotores(VEL_RETA, VEL_CURVA_SUAVE);
+  if (!esq && !cen && dir) {
+    ultimoLado = 1;
+    erroAnterior = 1;
+    moverMotores(VEL_GIRO, -VEL_GIRO);
+    return;
   }
-  else if (!esq && !cen && dir) {
-    // Apenas Direita (0 0 1) -> Gira no eixo para direita
-    ultimaDirecao = 1;
-    moverMotores(VEL_GIRO_FECHADO, -VEL_GIRO_FECHADO);
+
+  // 5. Demais casos: controle PD
+  // erro: -0.5 (1 1 0) | 0 (0 1 0, 1 1 1, 1 0 1) | +0.5 (0 1 1)
+  float erro = (float)(dir - esq) / qtd;
+  if (erro < 0) ultimoLado = -1;
+  else if (erro > 0) ultimoLado = 1;
+
+  unsigned long agora = millis();
+  if (agora - ultimoControle >= PERIODO_PD) {
+    float derivada = erro - erroAnterior;
+    correcao = KP * erro + KD * derivada;
+    erroAnterior = erro;
+    ultimoControle = agora;
   }
-  else if (esq && cen && dir) {
-    // Cruzamento (1 1 1) -> Segue reto
-    moverMotores(VEL_RETA, VEL_RETA);
+
+  // erro negativo (linha à esquerda) => motor esquerdo mais lento => vira à esquerda
+  int velEsq = (int)(VEL_BASE + correcao);
+  int velDir = (int)(VEL_BASE - correcao);
+  moverMotores(constrain(velEsq, 0, 255), constrain(velDir, 0, 255));
+}
+
+// =========================================================================
+// 6. LINHA PERDIDA
+// =========================================================================
+
+void tratarLinhaPerdida() {
+  unsigned long agora = millis();
+  if (!perdido) {
+    perdido = true;
+    inicioPerdida = agora;
   }
-  else {
-    // Nenhum sensor detecta a linha (0 0 0):
-    // Segue reto em vez de ficar rodando sem controle
-    moverMotores(VEL_RETA, VEL_RETA);
+  unsigned long tempo = agora - inicioPerdida;
+
+  // Procurou demais: para (ele retoma sozinho se achar a linha de novo)
+  if (tempo > TEMPO_MAX_PERDIDO) {
+    desligarMotores();
+    return;
+  }
+
+  // Perdeu estando no centro: provável falha na linha, segue reto um instante
+  if (fabs(erroAnterior) < 0.1 && tempo < TEMPO_LACUNA) {
+    moverMotores(VEL_BASE, VEL_BASE);
+    return;
+  }
+
+  // Caso contrário, gira para o lado onde a linha foi vista por último
+  if (ultimoLado < 0) {
+    moverMotores(-VEL_GIRO, VEL_GIRO);
+  } else if (ultimoLado > 0) {
+    moverMotores(VEL_GIRO, -VEL_GIRO);
+  } else {
+    moverMotores(VEL_BASE, VEL_BASE); // ainda sem histórico (início)
   }
 }
 
 // =========================================================================
-// 5. CONTROLE DE MOTORES E SENSORES
+// 7. ULTRASSOM
+// =========================================================================
+
+void atualizarObstaculo() {
+  unsigned long agora = millis();
+  if (agora - ultimaMedicao < INTERVALO_ULTRASSOM) return;
+  ultimaMedicao = agora;
+
+  long d = medirDistancia();
+  if (d > 0 && d <= DISTANCIA_PARADA) {
+    if (leiturasPerto < 2) leiturasPerto++;
+  } else {
+    leiturasPerto = 0;
+  }
+  // Exige 2 leituras seguidas para evitar parada por ruído
+  obstaculo = (leiturasPerto >= 2);
+}
+
+long medirDistancia() {
+  digitalWrite(TRIG, LOW);
+  delayMicroseconds(2);
+  digitalWrite(TRIG, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(TRIG, LOW);
+
+  // Timeout de 3 ms (~50 cm): suficiente e não trava o loop
+  long duracao = pulseIn(ECHO, HIGH, 3000);
+  if (duracao == 0) return 999;
+  return (duracao * 0.034) / 2;
+}
+
+// =========================================================================
+// 8. CONTROLE DE MOTORES
 // =========================================================================
 
 void moverMotores(int velEsq, int velDir) {
@@ -159,18 +274,6 @@ void moverMotores(int velEsq, int velDir) {
   }
 }
 
-long medirDistancia() {
-  digitalWrite(TRIG, LOW);
-  delayMicroseconds(2);
-  digitalWrite(TRIG, HIGH);
-  delayMicroseconds(10);
-  digitalWrite(TRIG, LOW);
-
-  long duracao = pulseIn(ECHO, HIGH, 12000);
-  if (duracao == 0) return 999;
-  return (duracao * 0.034) / 2;
-}
-
 void frearMotores() {
   digitalWrite(IN1, HIGH);
   digitalWrite(IN2, HIGH);
@@ -193,3 +296,17 @@ void desligarMotores() {
   digitalWrite(IN4, LOW);
   analogWrite(ENB, 0);
 }
+
+// =========================================================================
+// COMO CALIBRAR (nesta ordem)
+// =========================================================================
+// 1. Deixe DEBUG = true, abra o Monitor Serial (9600) e passe o robô pela
+//    linha na mão. Deve aparecer 0 1 0 no centro, 1 1 0 / 0 1 1 nos lados.
+//    Se, numa curva, ele só mostra 0 0 0, o problema é de hardware: altura
+//    dos sensores (3 a 8 mm do chão), potenciômetro de sensibilidade ou
+//    espaçamento (deve ser parecido com a largura da linha).
+// 2. Começo ruim, não faz curva fechada: aumente VEL_GIRO (ex.: 190) ou
+//    reduza VEL_BASE (ex.: 120).
+// 3. Balança demais nas retas: reduza KP (ex.: 80) e/ou aumente KD (ex.: 45).
+// 4. Reage devagar nas curvas suaves: aumente KP (ex.: 140).
+// 5. Só depois que estiver seguindo bem, vá subindo VEL_BASE de 10 em 10.
